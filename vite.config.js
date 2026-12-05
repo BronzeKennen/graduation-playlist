@@ -1,10 +1,12 @@
-import adapter from '@sveltejs/adapter-auto'
+import adapter from '@sveltejs/adapter-node'
 import { sveltekit } from '@sveltejs/kit/vite'
 import { defineConfig } from 'vite'
 
 export default defineConfig({
   // SvelteKit 3 takes its config here; svelte.config.js is no longer read.
+  // `npm run build` makes a standalone Node server in build/; `npm start` runs it.
   plugins: [sveltekit({ adapter: adapter() })],
+  // Only for `npm run dev`; the built server takes HOST and PORT from .env.
   server: {
     // Listen on all interfaces so other machines on the LAN can reach it.
     host: '0.0.0.0',
