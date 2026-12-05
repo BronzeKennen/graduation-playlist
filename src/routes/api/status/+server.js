@@ -1,0 +1,27 @@
+import { json } from '@sveltejs/kit'
+import { PARTY_PASSCODE } from '$app/env/private'
+import { guestId } from '#lib/server/guards.js'
+import { MAX_SONGS_PER_GUEST, viewFor } from '#lib/server/guest-songs.js'
+import { getStatus } from '#lib/server/playlist.js'
+
+/**
+ * GET /api/status → { ready, reason, passcodeRequired, maxSongs, songs, mineCount }
+ * `songs` is the playlist in order; `mine` marks the ones this guest added.
+ * If the playlist can't be loaded: `playlistError: true` and no `songs`.
+ */
+export async function GET(event) {
+  const status = await getStatus()
+  /** @type {{ songs?: any[], mineCount?: number, playlistError?: boolean }} */
+  let playlist
+  try {
+    playlist = await viewFor(guestId(event))
+  } catch (err) {
+    console.error('[api/status] could not load the playlist:', err instanceof Error ? err.message : err)
+    // No `songs`, so the page keeps the list it has instead of showing an empty playlist.
+    playlist = { playlistError: true }
+  }
+  return json(
+    { ...status, passcodeRequired: Boolean(PARTY_PASSCODE), maxSongs: MAX_SONGS_PER_GUEST, ...playlist },
+    { headers: { 'Cache-Control': 'no-store' } },
+  )
+}

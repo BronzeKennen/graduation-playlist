@@ -1,0 +1,35 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color-scheme: light dark;
+  color: #213547;
+  background-color: #ffffff;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color: #e2e8f0;
+    background-color: #0f172a;
+  }
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  /* One column, exactly as wide as the screen: long song names get cut off with "…"
+     instead of widening the page. */
+  grid-template-columns: minmax(0, 1fr);
+  /* Centered left-to-right, starting at the top of the page. */
+  justify-items: center;
+  align-items: start;
+}
+
+button {
+  font: inherit;
+  padding: 0.6em 1.2em;
+  border-radius: 8px;
+  border: 1px solid #888;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}

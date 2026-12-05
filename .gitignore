@@ -1,0 +1,14 @@
+node_modules
+dist
+build
+.svelte-kit
+.DS_Store
+
+# Spotify credentials live here; never commit them.
+.env
+.env.*
+!.env.example
+
+# Claude Code's settings for this computer only.
+.claude/settings.local.json
+.claude/.cc-writes
