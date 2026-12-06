@@ -2,8 +2,10 @@
 // An invite lets a set number of people join, or any number, optionally until
 // it expires, and the admin can disable it. Each browser that joins becomes a
 // member, with its own songs and name, for as long as it keeps its guest cookie:
-// disabling or expiring an invite only stops new people joining with it.
-// Saved to disk so a restart keeps it. Server-only.
+// disabling or expiring an invite only stops new people joining with it. The
+// admin can remove a member: that browser can't use the playlist or join again
+// (until the admin lets it back in), but its songs, votes, name and place on its
+// invite all stay. Saved to disk so a restart keeps it. Server-only.
 import { randomBytes, randomInt } from 'node:crypto'
 import path from 'node:path'
 import { existingGuestId, hashGuest } from './guards.js'
@@ -33,7 +35,10 @@ export const INVITE_CODE = /^[a-hjkmnp-z2-9]{12}$/
  * @property {boolean} disabled
  * @property {string} createdAt
  */
-/** @typedef {{ invite: string | null, joinedAt: string, name?: string }} Member invite is null for the admin's browser */
+/**
+ * @typedef {{ invite: string | null, joinedAt: string, name?: string, removedAt?: string }} Member
+ * invite is null for the admin's browser; removedAt is set while the admin has them removed
+ */
 /** @typedef {'open' | 'disabled' | 'expired' | 'full'} InviteState */
 /** @typedef {{ invites: Invite[], members: Map<string, Member> }} State members by hashed guest ID */
 
@@ -63,6 +68,7 @@ async function load() {
     /** @type {Member} */
     const member = { invite: typeof m.invite === 'string' ? m.invite : null, joinedAt: String(m.joinedAt ?? '') }
     if (typeof m.name === 'string' && m.name) member.name = m.name
+    if (typeof m.removedAt === 'string' && m.removedAt) member.removedAt = m.removedAt
     loaded.members.set(guest, member)
   }
   state = loaded
@@ -92,12 +98,15 @@ function stateOf(s, invite) {
 const findByCode = (s, code) => (INVITE_CODE.test(code) ? s.invites.find((invite) => invite.code === code) : undefined)
 
 /**
- * Whether this browser has joined (or is the admin's). Never hands out a guest cookie.
+ * Whether this browser has joined (or is the admin's), or was removed by the
+ * admin. Never hands out a guest cookie.
  * @param {{ cookies: import('@sveltejs/kit').Cookies }} event
+ * @returns {Promise<'member' | 'removed' | 'none'>}
  */
-export async function isMember({ cookies }) {
+export async function accessOf({ cookies }) {
   const id = existingGuestId(cookies)
-  return id !== null && (await load()).members.has(hashGuest(id))
+  const member = id === null ? undefined : (await load()).members.get(hashGuest(id))
+  return !member ? 'none' : member.removedAt ? 'removed' : 'member'
 }
 
 /** What the invite link with this code would do right now. @param {string} code @returns {Promise<InviteState | 'unknown'>} */
@@ -110,13 +119,15 @@ export async function inviteState(code) {
 /**
  * Joins this browser to the party with an invite, if the invite still works.
  * @param {string} code @param {string} guestId
- * @returns {Promise<'joined' | 'member' | 'unknown' | Exclude<InviteState, 'open'>>} 'member' if it had joined already
+ * @returns {Promise<'joined' | 'member' | 'removed' | 'unknown' | Exclude<InviteState, 'open'>>}
+ *   'member' if it had joined already; 'removed' if the admin removed it (no invite brings it back)
  */
 export function join(code, guestId) {
   return serialize(async () => {
     const s = await load()
     const guest = hashGuest(guestId)
-    if (s.members.has(guest)) return 'member'
+    const existing = s.members.get(guest)
+    if (existing) return existing.removedAt ? 'removed' : 'member'
     const invite = findByCode(s, code)
     if (!invite) return 'unknown'
     const now = stateOf(s, invite)
@@ -164,6 +175,38 @@ export function setName(guestId, name) {
       await save(s)
     }
     return true
+  })
+}
+
+/**
+ * Everyone who joined, newest first, removed people included.
+ * @returns {Promise<{ guest: string, name: string | null, invite: string | null, joinedAt: string, removed: boolean }[]>}
+ *   guest: the hashed guest ID; invite: the ID of the invite they joined with, null for the admin's browser
+ */
+export async function listPeople() {
+  const s = await load()
+  return [...s.members]
+    .map(([guest, m]) => ({ guest, name: m.name ?? null, invite: m.invite, joinedAt: m.joinedAt, removed: Boolean(m.removedAt) }))
+    .reverse()
+}
+
+/**
+ * Removes a member (that browser can't use the playlist or join again) or lets
+ * them back in. Their songs, votes, name and place on their invite stay either way.
+ * @param {string} guest hashed guest ID @param {boolean} removed
+ * @returns {Promise<{ name: string | null } | null>} null if there's no such member
+ */
+export function setRemoved(guest, removed) {
+  return serialize(async () => {
+    const s = await load()
+    const member = s.members.get(guest)
+    if (!member) return null
+    if (Boolean(member.removedAt) !== removed) {
+      if (removed) member.removedAt = new Date().toISOString()
+      else delete member.removedAt
+      await save(s)
+    }
+    return { name: member.name ?? null }
   })
 }
 

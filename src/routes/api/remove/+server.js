@@ -3,12 +3,13 @@ import { guestId, limitKey, requireSameOrigin } from '#lib/server/guards.js'
 import { removeFor } from '#lib/server/guest-songs.js'
 import { TRACK_ID, UnavailableError } from '#lib/server/playlist.js'
 import { createRateLimiter } from '#lib/server/rate-limit.js'
-import { SpotifyError } from '#lib/server/spotify.js'
+import { SpotifyPaused } from '#lib/server/spotify.js'
 
 const perMinute = createRateLimiter({ windowMs: 60_000, max: 10 })
 
-/** @param {number} status @param {string} error */
-const fail = (status, error) => json({ error }, { status })
+/** @param {number} status @param {string} error @param {number} [retryAfter] */
+const fail = (status, error, retryAfter) =>
+  json({ error }, { status, headers: retryAfter ? { 'Retry-After': String(retryAfter) } : undefined })
 
 /** POST /api/remove { trackId } → { songs, mineCount }. Only songs this guest added can be removed. */
 export async function POST(event) {
@@ -29,7 +30,7 @@ export async function POST(event) {
     return json({ songs, mineCount })
   } catch (err) {
     if (err instanceof UnavailableError) return fail(503, `Removing songs is off: ${err.message}`)
-    if (err instanceof SpotifyError && err.status === 429) return fail(429, 'Spotify is busy, try again in a minute')
+    if (err instanceof SpotifyPaused) return fail(503, err.message, err.seconds)
     console.error('[api/remove]', err instanceof Error ? err.message : err)
     return fail(502, 'Could not remove the song right now')
   }

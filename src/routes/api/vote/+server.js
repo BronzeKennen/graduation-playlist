@@ -3,7 +3,7 @@ import { guestId, limitKey, partyPasscodeProblem, requireSameOrigin } from '#lib
 import { voteFor } from '#lib/server/guest-songs.js'
 import { TRACK_ID, UnavailableError } from '#lib/server/playlist.js'
 import { createRateLimiter } from '#lib/server/rate-limit.js'
-import { SpotifyError } from '#lib/server/spotify.js'
+import { SpotifyPaused } from '#lib/server/spotify.js'
 
 // Per guest; plenty for people tapping arrows, not for a script.
 const perMinute = createRateLimiter({ windowMs: 60_000, max: 60 })
@@ -42,7 +42,7 @@ export async function POST(event) {
     return json({ songs, mineCount })
   } catch (err) {
     if (err instanceof UnavailableError) return fail(503, `Voting is off: ${err.message}`)
-    if (err instanceof SpotifyError && err.status === 429) return fail(429, 'Spotify is busy, try again in a minute')
+    if (err instanceof SpotifyPaused) return fail(503, err.message, err.seconds)
     console.error('[api/vote]', err instanceof Error ? err.message : err)
     return fail(502, 'Could not save your vote right now')
   }

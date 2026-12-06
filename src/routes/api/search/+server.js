@@ -1,9 +1,10 @@
 import { json } from '@sveltejs/kit'
 import { limitKey } from '#lib/server/guards.js'
 import { createRateLimiter } from '#lib/server/rate-limit.js'
-import { searchTracks, SpotifyError } from '#lib/server/spotify.js'
+import { searchTracks, SpotifyPaused } from '#lib/server/spotify.js'
 
-const MIN_LENGTH = 2
+// Shorter searches match too much to be useful, and each costs a request to Spotify.
+const MIN_LENGTH = 3
 const MAX_LENGTH = 100
 const MAX_LIMIT = 10
 
@@ -12,7 +13,7 @@ const searches = createRateLimiter({ windowMs: 60_000, max: 60 })
 
 /** GET /api/search?q=<text>&limit=<1-10> → [{ id, name, artists, album, image, url, uri }] */
 export async function GET(event) {
-  const { url, request } = event
+  const { url } = event
   const q = (url.searchParams.get('q') ?? '').trim()
   if (q.length < MIN_LENGTH) return json([])
   if (q.length > MAX_LENGTH) return json({ error: 'Query too long' }, { status: 400 })
@@ -25,17 +26,13 @@ export async function GET(event) {
   const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 8, 1), MAX_LIMIT)
 
   try {
-    const tracks = await searchTracks(q, limit, request.signal)
-    // Let the browser reuse identical searches for a minute.
-    return json(tracks, { headers: { 'Cache-Control': 'private, max-age=60' } })
+    // Not cancelled when the guest types on: the results are kept for whoever searches the same.
+    const tracks = await searchTracks(q, limit)
+    // The server keeps results for 10 minutes; the browser may too.
+    return json(tracks, { headers: { 'Cache-Control': 'private, max-age=600' } })
   } catch (err) {
-    if (err instanceof SpotifyError) {
-      console.error('[api/search]', err.message)
-      const headers = err.retryAfter ? { 'Retry-After': err.retryAfter } : undefined
-      return json({ error: err.status === 429 ? 'Too many searches, slow down' : 'Search unavailable' }, { status: err.status, headers })
-    }
-    // The browser cancelled (user kept typing); nobody is waiting for an answer.
-    if (err instanceof Error && err.name === 'AbortError') return new Response(null, { status: 499 })
-    throw err
+    if (err instanceof SpotifyPaused) return json({ error: err.message }, { status: 503, headers: { 'Retry-After': String(err.seconds) } })
+    console.error('[api/search]', err instanceof Error ? err.message : err)
+    return json({ error: 'Search unavailable' }, { status: 502 })
   }
 }

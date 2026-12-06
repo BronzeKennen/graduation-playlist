@@ -45,6 +45,17 @@
   function share(invite) {
     navigator.share({ title: 'Graduation Playlist', text: 'Add your songs to the graduation playlist:', url: invite.link }).catch(() => {})
   }
+
+  let removedCount = $derived(data.admin ? data.people.filter((person) => person.removed).length : 0)
+
+  /** Asks before removing someone (letting them back in needs no asking). @param {SubmitEvent} event @param {{ name: string | null, removed: boolean }} person */
+  function confirmRemove(event, person) {
+    if (person.removed) return
+    const who = person.name ?? 'this person (no name yet)'
+    if (!confirm(`Remove ${who}? They won't be able to use the playlist from that browser any more. Their songs and votes stay.`)) {
+      event.preventDefault()
+    }
+  }
 </script>
 
 <svelte:head>
@@ -85,6 +96,12 @@
         <dt>Adding songs</dt>
         <dd class={data.status.ready ? 'ok' : ''}>{data.status.ready ? 'on' : `off: ${data.status.reason}`}</dd>
       </dl>
+      {#if data.status.paused}
+        <p class="hint">
+          Spotify answered "too many requests", so nothing is sent to it until then. Guests still see the playlist and can vote; adding,
+          removing and new searches wait.
+        </p>
+      {/if}
       {#if data.status.connectedAs}
         <form method="POST" action="/disconnect"><button>Disconnect</button></form>
       {:else}
@@ -131,7 +148,8 @@
             <h3>{invite.label || 'Invite'} <span class="badge {invite.state}">{STATES[invite.state]}</span></h3>
             <p>
               {invite.maxUses === null ? `${invite.uses} joined · no limit` : `${invite.uses} of ${invite.maxUses} joined`} ·
-              {invite.expires ? `${invite.state === 'expired' ? 'expired' : 'expires'} ${invite.expires}` : 'never expires'}
+              {invite.expires ? `${invite.state === 'expired' ? 'expired' : 'expires'} ${invite.expires}` : 'never expires'} ·
+              created {invite.created}
             </p>
             <input id="link-{invite.id}" class="link" readonly value={invite.link} aria-label="Invite link" onfocus={(e) => e.currentTarget.select()} />
             <div class="actions">
@@ -147,6 +165,37 @@
         </article>
       {:else}
         <p class="hint">No invites yet.</p>
+      {/each}
+    </section>
+
+    <section id="people">
+      <h2>People <small>{data.people.length} joined{removedCount ? ` · ${removedCount} removed` : ''}</small></h2>
+      <p class="hint">
+        Everyone who joined, newest first. Removing someone stops them using the playlist from that browser, and no invite lets it
+        back in. Their songs, votes and name stay, and so does their place on the invite.
+      </p>
+
+      {#each data.people as person (person.id)}
+        <div class="person" class:off={person.removed}>
+          <div class="who">
+            <div class="name">
+              {#if person.name}<strong><bdi>{person.name}</bdi></strong>{:else}<em>No name yet</em>{/if}
+              {#if person.you}<span class="badge open">You</span>{/if}
+              {#if person.removed}<span class="badge disabled">Removed</span>{/if}
+            </div>
+            <p>
+              via <bdi>{person.via}</bdi> · joined {person.joined} · {person.songs === 1 ? '1 song' : `${person.songs} songs`}
+            </p>
+          </div>
+          {#if !person.you}
+            <form method="POST" action="/connect/people/{person.id}" onsubmit={(e) => confirmRemove(e, person)}>
+              <input type="hidden" name="removed" value={person.removed ? 'false' : 'true'} />
+              <button class:danger={!person.removed}>{person.removed ? 'Let back in' : 'Remove'}</button>
+            </form>
+          {/if}
+        </div>
+      {:else}
+        <p class="hint">Nobody has joined yet.</p>
       {/each}
     </section>
   {/if}
@@ -331,6 +380,50 @@
   .danger:hover {
     border-color: #e5484d;
     color: #e5484d;
+  }
+  h2 small {
+    font-size: 0.75em;
+    font-weight: normal;
+  }
+  .person {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    margin-top: 0.5rem;
+    padding: 0.6rem 0.8rem;
+    border: 1px solid #8884;
+    border-radius: 10px;
+  }
+  .who {
+    flex: 1;
+    min-width: 0;
+  }
+  .person.off .who {
+    opacity: 0.55;
+  }
+  .name {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    overflow-wrap: anywhere;
+  }
+  .name em {
+    opacity: 0.7;
+  }
+  .who p {
+    margin: 0.15rem 0 0;
+    font-size: 0.85rem;
+    opacity: 0.75;
+    overflow-wrap: anywhere;
+  }
+  .person form {
+    margin: 0;
+  }
+  .person button {
+    font-size: 0.9rem;
+    padding: 0.4em 0.9em;
+    white-space: nowrap;
   }
   /* Phones: the QR code on top, big enough to scan from someone else's screen. */
   @media (max-width: 30rem) {

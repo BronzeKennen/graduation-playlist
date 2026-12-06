@@ -2,7 +2,7 @@
 // token, and adding songs to the one configured playlist. Server-only.
 import { createHash, randomBytes } from 'node:crypto'
 import { SPOTIFY_CLIENT_ID, SPOTIFY_PLAYLIST_ID, SPOTIFY_REDIRECT_URI } from '$app/env/private'
-import { isrcOf, SpotifyError } from './spotify.js'
+import { checkPause, isrcOf, pauseFor, SpotifyError, SpotifyPaused, spotifyPause } from './spotify.js'
 import { deleteToken, loadToken, saveToken } from './token-store.js'
 
 const AUTHORIZE_URL = 'https://accounts.spotify.com/authorize'
@@ -18,7 +18,12 @@ export const TRACK_ID = /^[0-9A-Za-z]{22}$/
 
 const LOGIN_TTL_MS = 10 * 60_000
 const MAX_PENDING_LOGINS = 5
+// How often the playlist is checked with Spotify: one small request.
 const RECHECK_MS = 60_000
+// After an add or remove here, the songs are taken as they are then, not fetched
+// again. A change made in the Spotify app at the same moment would be missed,
+// so this long after that, all the songs are fetched again anyway.
+const FULL_REFRESH_MS = 10 * 60_000
 const PAGE_SIZE = 50 // the most Spotify returns per page
 const MAX_PAGES = 50
 
@@ -89,7 +94,7 @@ export async function finishLogin(code, state) {
   if (typeof tokens.refresh_token !== 'string') throw new LoginError('Spotify sent no refresh token. Try again.')
 
   const me = await callApi('/me', tokens.access_token)
-  const playlist = await fetchPlaylist(tokens.access_token)
+  const playlist = await fetchPlaylist((path) => callApi(path, tokens.access_token))
   const problem = playlist ? playlistProblem(playlist, me.id) : 'the playlist was not found'
   if (problem) {
     const fix =
@@ -101,7 +106,7 @@ export async function finishLogin(code, state) {
 
   await saveToken({ refresh_token: tokens.refresh_token, account_id: me.id, scope: SCOPE, saved_at: new Date().toISOString() })
   session = { accessToken: tokens.access_token, expiresAt: expiry(tokens.expires_in), accountId: me.id }
-  playlistCheck = { checkedAt: Date.now(), name: playlist.name, problem: null }
+  playlistCheck = { checkedAt: Date.now(), name: playlist.name, problem: null, snapshot: snapshotOf(playlist) }
   songCache = null
   return { accountId: me.id, playlistName: playlist.name }
 }
@@ -110,7 +115,7 @@ export async function finishLogin(code, state) {
 export async function disconnect() {
   await deleteToken()
   session = null
-  playlistCheck = { checkedAt: 0, name: null, problem: null }
+  playlistCheck = { checkedAt: 0, name: null, problem: null, snapshot: null }
   songCache = null
 }
 
@@ -126,14 +131,18 @@ function assertScope(granted) {
 
 /* ---------- Tokens and API calls ---------- */
 
+// Both wait while Spotify is paused (see spotify.js), and a 429 pauses it.
+
 /** @param {Record<string, string>} params */
 async function requestToken(params) {
+  await checkPause()
   const res = await fetch(TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams(params),
     signal: AbortSignal.timeout(TIMEOUT_MS),
   })
+  if (res.status === 429) throw await pauseFor(res, 'POST /api/token')
   const body = await res.json().catch(() => ({}))
   // The error never includes `params`: they hold the login code or refresh token.
   if (!res.ok) throw new TokenError(res.status, typeof body.error === 'string' ? body.error : undefined)
@@ -142,15 +151,18 @@ async function requestToken(params) {
 
 /** @param {string} path @param {string} accessToken @param {RequestInit} [init] */
 async function callApi(path, accessToken, init = {}) {
+  await checkPause()
   const res = await fetch(API_URL + path, {
     ...init,
     headers: { Authorization: `Bearer ${accessToken}`, ...(init.body ? { 'Content-Type': 'application/json' } : {}) },
     signal: AbortSignal.timeout(TIMEOUT_MS),
   })
   if (res.ok) return res.status === 204 ? null : res.json()
+  const what = `${init.method ?? 'GET'} ${path.split('?')[0]}`
+  if (res.status === 429) throw await pauseFor(res, what)
   const body = await res.json().catch(() => null)
   const detail = typeof body?.error?.message === 'string' ? `: ${body.error.message}` : ''
-  throw new SpotifyError(res.status, `Spotify ${init.method ?? 'GET'} ${path.split('?')[0]} failed (${res.status}${detail})`, res.headers.get('Retry-After'))
+  throw new SpotifyError(res.status, `Spotify ${what} failed (${res.status}${detail})`)
 }
 
 /** @type {{ accessToken: string, expiresAt: number, accountId: string } | null} */
@@ -217,16 +229,21 @@ async function userApi(path, init) {
 
 /* ---------- The playlist ---------- */
 
-/** @param {string} accessToken */
-async function fetchPlaylist(accessToken) {
-  const fields = encodeURIComponent('id,name,public,collaborative,owner(id)')
+// Its details, and its version (snapshot_id), which changes whenever its songs do.
+const PLAYLIST_FIELDS = encodeURIComponent('id,name,public,collaborative,owner(id),snapshot_id')
+
+/** The playlist, or null if Spotify has no such playlist. @param {(path: string) => Promise<any>} get */
+async function fetchPlaylist(get) {
   try {
-    return await callApi(`/playlists/${SPOTIFY_PLAYLIST_ID}?fields=${fields}`, accessToken)
+    return await get(`/playlists/${SPOTIFY_PLAYLIST_ID}?fields=${PLAYLIST_FIELDS}`)
   } catch (err) {
     if (err instanceof SpotifyError && err.status === 404) return null
     throw err
   }
 }
+
+/** @param {any} reply a playlist, or Spotify's reply to a change @returns {string | null} */
+const snapshotOf = (reply) => (typeof reply?.snapshot_id === 'string' ? reply.snapshot_id : null)
 
 /** @param {any} playlist @param {string} accountId */
 function playlistProblem(playlist, accountId) {
@@ -236,32 +253,58 @@ function playlistProblem(playlist, accountId) {
   return null
 }
 
-/** @type {{ checkedAt: number, name: string | null, problem: string | null }} */
-let playlistCheck = { checkedAt: 0, name: null, problem: null }
+/** @type {{ checkedAt: number, name: string | null, problem: string | null, snapshot: string | null }} */
+let playlistCheck = { checkedAt: 0, name: null, problem: null, snapshot: null }
+/** @type {Promise<void> | null} the check in progress, shared by everyone asking at once */
+let checking = null
 
-// Checked again every minute, so making the playlist private switches adding off.
-async function ensurePlaylist() {
+/**
+ * Checks the playlist with Spotify at most once a minute (or now, if `force`), in
+ * one small request: whether it's still the party account's and public (making
+ * it private switches adding off), and its version, which tells whether its songs
+ * changed. While Spotify is paused, the last check stands.
+ */
+async function ensurePlaylist(force = false) {
   if (!SPOTIFY_PLAYLIST_ID) throw new UnavailableError('no playlist is set up yet')
-  if (Date.now() - playlistCheck.checkedAt > RECHECK_MS) {
-    const { accessToken, accountId } = await getSession()
-    const playlist = await fetchPlaylist(accessToken)
-    playlistCheck = {
-      checkedAt: Date.now(),
-      name: playlist?.name ?? null,
-      problem: playlist ? playlistProblem(playlist, accountId) : 'the playlist was not found',
+  if (force || Date.now() - playlistCheck.checkedAt >= RECHECK_MS) {
+    checking ??= checkPlaylist().finally(() => {
+      checking = null
+    })
+    try {
+      await checking
+    } catch (err) {
+      if (!(err instanceof SpotifyPaused && playlistCheck.checkedAt)) throw err
     }
   }
   if (playlistCheck.problem) throw new UnavailableError(playlistCheck.problem)
 }
 
+async function checkPlaylist() {
+  const playlist = await fetchPlaylist(userApi)
+  const { accountId } = await getSession()
+  playlistCheck = {
+    checkedAt: Date.now(),
+    name: playlist?.name ?? null,
+    problem: playlist ? playlistProblem(playlist, accountId) : 'the playlist was not found',
+    snapshot: snapshotOf(playlist),
+  }
+}
+
 /** @typedef {{ id: string, name: string, artists: string, image: string | null, url: string }} Song */
 
 /**
- * isrcs: track ID → ISRC, for finding previews; kept apart so it's never sent to guests.
- * @type {{ songs: Song[], ids: Set<string>, isrcs: Map<string, string>, snapshot: string | null, checkedAt: number } | null}
+ * @typedef {object} SongCache
+ * @property {Song[]} songs
+ * @property {Set<string>} ids
+ * @property {Map<string, string>} isrcs track ID → ISRC, for finding previews; kept apart so it's never sent to guests
+ * @property {string | null} snapshot the playlist version the songs are; after an add or remove here, the version Spotify gave that change
+ * @property {Set<string>} older the versions that adds and removes here replaced
+ * @property {number} fetchedAt when all the songs were last fetched
+ * @property {number} patchedAt when an add or remove here first changed them since; 0 if none did
  */
+
+/** @type {SongCache | null} */
 let songCache = null
-const SONGS_TTL_MS = 15_000
 
 /** @param {any} t @returns {Song} */
 const toSong = (t) => ({
@@ -278,18 +321,34 @@ const toSong = (t) => ({
 const itemsPath = () => `/playlists/${SPOTIFY_PLAYLIST_ID}/items`
 
 /**
- * The playlist's songs in playlist order. Every 15 seconds one small request
- * asks Spotify for the playlist's version (snapshot_id); all the songs (50 per
- * request, so 20 requests for 1000 songs) are fetched again only when it changed.
+ * The playlist's songs in playlist order. All of them are fetched (50 per
+ * request, so 20 requests for 1000 songs) only when the minute's check finds a
+ * new version of the playlist; adds and removes here change them directly.
+ * While Spotify is paused, the songs it sent last are used.
  */
 async function playlistSongs() {
-  if (songCache && Date.now() - songCache.checkedAt < SONGS_TTL_MS) return songCache
-  const meta = await userApi(`/playlists/${SPOTIFY_PLAYLIST_ID}?fields=snapshot_id`)
-  const snapshot = typeof meta?.snapshot_id === 'string' ? meta.snapshot_id : null
-  if (songCache && snapshot && snapshot === songCache.snapshot) {
-    songCache.checkedAt = Date.now()
-    return songCache
+  const due = Boolean(songCache?.patchedAt && Date.now() - songCache.patchedAt >= FULL_REFRESH_MS)
+  await ensurePlaylist(due)
+  if (songCache && !due && isCurrent(songCache, playlistCheck.snapshot)) return songCache
+  try {
+    songCache = await fetchSongs(playlistCheck.snapshot)
+  } catch (err) {
+    if (err instanceof SpotifyPaused && songCache) return songCache
+    throw err
   }
+  return songCache
+}
+
+/** Whether the songs are the version Spotify last reported. @param {SongCache} cache @param {string | null} snapshot */
+function isCurrent(cache, snapshot) {
+  // Spotify didn't say: then they're fetched again every minute.
+  if (!snapshot) return Date.now() - cache.fetchedAt < RECHECK_MS
+  // Right after an add or remove here, Spotify may still report the version from before it.
+  return snapshot === cache.snapshot || cache.older.has(snapshot)
+}
+
+/** All the songs, as they are now. @param {string | null} snapshot the version Spotify just reported @returns {Promise<SongCache>} */
+async function fetchSongs(snapshot) {
   // If the playlist changes while this runs, the version saved below is already
   // out of date, so the next check simply fetches again.
   /** @type {Song[]} */
@@ -319,8 +378,19 @@ async function playlistSongs() {
     // Only follow links back to the API, so the token never goes anywhere else.
     path = typeof data.next === 'string' && data.next.startsWith(`${API_URL}/`) ? data.next.slice(API_URL.length) : null
   }
-  songCache = { songs, ids: new Set(songs.map((s) => s.id)), isrcs, snapshot, checkedAt: Date.now() }
-  return songCache
+  return { songs, ids: new Set(songs.map((s) => s.id)), isrcs, snapshot, older: new Set(), fetchedAt: Date.now(), patchedAt: 0 }
+}
+
+/**
+ * After an add or remove here: takes the playlist version Spotify gave the
+ * change, so the change isn't fetched back. @param {any} reply
+ */
+function adoptVersion(reply) {
+  const snapshot = snapshotOf(reply)
+  if (!songCache || !snapshot) return
+  if (songCache.snapshot) songCache.older.add(songCache.snapshot)
+  songCache.snapshot = snapshot
+  songCache.patchedAt ||= Date.now()
 }
 
 let queue = Promise.resolve()
@@ -343,10 +413,9 @@ function serialize(task) {
 export function addTrack(track) {
   if (!TRACK_ID.test(track?.id)) throw new Error('invalid track id')
   return serialize(async () => {
-    await ensurePlaylist()
     const cache = await playlistSongs()
     if (cache.ids.has(track.id)) return { added: false }
-    await userApi(itemsPath(), {
+    const reply = await userApi(itemsPath(), {
       method: 'POST',
       // Position 0 is the top; without it Spotify adds to the end.
       body: JSON.stringify({ uris: [`spotify:track:${track.id}`], position: 0 }),
@@ -355,6 +424,7 @@ export function addTrack(track) {
     cache.songs.unshift({ id, name, artists, image, url })
     cache.ids.add(id)
     if (isrc) cache.isrcs.set(id, isrc)
+    adoptVersion(reply)
     return { added: true }
   })
 }
@@ -367,7 +437,7 @@ export function removeTrack(trackId) {
   if (!TRACK_ID.test(trackId)) throw new Error('invalid track id')
   return serialize(async () => {
     await ensurePlaylist()
-    await userApi(itemsPath(), {
+    const reply = await userApi(itemsPath(), {
       method: 'DELETE',
       body: JSON.stringify({ items: [{ uri: `spotify:track:${trackId}` }] }),
     })
@@ -376,15 +446,13 @@ export function removeTrack(trackId) {
       songCache.ids.delete(trackId)
       songCache.isrcs.delete(trackId)
     }
+    adoptVersion(reply)
   })
 }
 
-/** The playlist's songs, in playlist order (refreshed every 15 seconds). */
+/** The playlist's songs, in playlist order (checked with Spotify once a minute). */
 export function getPlaylistSongs() {
-  return serialize(async () => {
-    await ensurePlaylist()
-    return [...(await playlistSongs()).songs]
-  })
+  return serialize(async () => [...(await playlistSongs()).songs])
 }
 
 /**
@@ -395,7 +463,6 @@ export function getPlaylistSongs() {
  */
 export function findPlaylistSong(trackId) {
   return serialize(async () => {
-    await ensurePlaylist()
     const cache = await playlistSongs()
     return cache.ids.has(trackId) ? { isrc: cache.isrcs.get(trackId) ?? null } : null
   })
@@ -403,15 +470,21 @@ export function findPlaylistSong(trackId) {
 
 /* ---------- Status ---------- */
 
-/** What guests see: whether adding works and, if not, a reason that's safe to show. */
+/**
+ * What guests see: whether adding works and, if not, a reason that's safe to
+ * show. `paused`: Spotify asked this app to wait; the playlist as it was still
+ * shows, and votes still count.
+ */
 export async function getStatus() {
   try {
     await ensurePlaylist()
-    return { ready: true, reason: null }
+    const pause = await spotifyPause()
+    return pause ? { ready: false, reason: pause.message, paused: true } : { ready: true, reason: null, paused: false }
   } catch (err) {
-    if (err instanceof UnavailableError) return { ready: false, reason: err.message }
+    if (err instanceof UnavailableError) return { ready: false, reason: err.message, paused: false }
+    if (err instanceof SpotifyPaused) return { ready: false, reason: err.message, paused: true }
     console.error('[playlist] status check failed:', err instanceof Error ? err.message : err)
-    return { ready: false, reason: 'Spotify is not reachable right now' }
+    return { ready: false, reason: 'Spotify is not reachable right now', paused: false }
   }
 }
 

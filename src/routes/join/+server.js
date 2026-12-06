@@ -25,6 +25,7 @@ export async function POST(event) {
   if (!guest) redirect(303, `${invitePage}?nocookie`)
 
   const result = await join(code, guest)
-  // Anything else: the invite page says why (disabled, expired, full).
-  redirect(303, result === 'joined' || result === 'member' ? '/' : invitePage)
+  // The playlist page also tells removed people they were removed. Anything
+  // else: the invite page says why (disabled, expired, full).
+  redirect(303, result === 'joined' || result === 'member' || result === 'removed' ? '/' : invitePage)
 }

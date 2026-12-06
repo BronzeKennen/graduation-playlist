@@ -12,8 +12,12 @@
    */
 
   const REFRESH_MS = 30_000
+  // After 5 minutes without a tap, key press or scroll, the page stops refreshing
+  // until the guest is back, so a tab left open doesn't keep asking.
+  const IDLE_MS = 5 * 60_000
 
-  let status = $state({ ready: false, reason: 'checking…', passcodeRequired: false, maxSongs: 3 })
+  // paused: Spotify asked the server to wait. Adding is off, but the list shows and votes count.
+  let status = $state({ ready: false, reason: 'checking…', paused: false, passcodeRequired: false, maxSongs: 5 })
   /** @type {Song[]} the playlist, in playlist order */
   let songs = $state([])
   let mineCount = $state(0)
@@ -46,6 +50,10 @@
   let nameError = $state('')
   /** @type {{ id: string, name: string } | null} the song to add once the guest has a name; null when changing it */
   let pendingTrack = $state(null)
+
+  /** The guest has been away IDLE_MS: no refreshing until they're back. */
+  let idle = $state(false)
+  let lastActive = Date.now()
 
   // Every request gets a number, and only the newest one's reply updates the list:
   // the server handles requests in order, so that reply includes the older ones.
@@ -97,17 +105,40 @@
     }
   }
 
+  // What counts as the guest being there. A window merely left open behind
+  // others counts as visible, so seeing the page isn't enough.
+  const ACTIVITY = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'scroll', 'focus']
+
+  /** The guest did something: the page keeps refreshing, or starts again. */
+  function wake() {
+    lastActive = Date.now()
+    if (!idle) return
+    idle = false
+    refresh()
+  }
+
   onMount(() => {
     if (!data.member) return
     refresh()
     const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') refresh()
+      if (idle || document.visibilityState !== 'visible') return
+      if (Date.now() - lastActive >= IDLE_MS) idle = true
+      else refresh()
     }, REFRESH_MS)
-    const onVisible = () => document.visibilityState === 'visible' && refresh()
+    // Coming back to the tab counts as being back.
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      lastActive = Date.now()
+      idle = false
+      refresh()
+    }
+    // Capture: scrolling the list and focusing a field don't bubble up to the window.
+    for (const type of ACTIVITY) window.addEventListener(type, wake, { capture: true, passive: true })
     document.addEventListener('visibilitychange', onVisible)
     return () => {
       clearInterval(timer)
       clearTimeout(flashTimer)
+      for (const type of ACTIVITY) window.removeEventListener(type, wake, { capture: true })
       document.removeEventListener('visibilitychange', onVisible)
     }
   })
@@ -308,14 +339,18 @@
 {#if !data.member}
   <main class="locked">
     <h1>Graduation Playlist</h1>
-    <p>This playlist is invite-only.</p>
-    <p class="note">Open the invite link the host sent you, or scan their QR code, then tap Join.</p>
+    {#if data.removed}
+      <p>The host removed you from this playlist.</p>
+    {:else}
+      <p>This playlist is invite-only.</p>
+      <p class="note">Open the invite link the host sent you, or scan their QR code, then tap Join.</p>
+    {/if}
   </main>
 {:else}
 <main>
   <h1>Graduation Playlist</h1>
 
-  {#if status.ready && status.passcodeRequired}
+  {#if status.passcodeRequired && (status.ready || status.paused)}
     <input class="passcode" type="password" placeholder="Party passcode" autocomplete="off" bind:value={passcode} />
   {/if}
 
@@ -336,6 +371,9 @@
 
   <section class="playlist" aria-label="Playlist">
     <h2>Playlist <span>{songs.length} {songs.length === 1 ? 'song' : 'songs'} · you added {mineCount}/{status.maxSongs}</span></h2>
+    {#if idle}
+      <button class="idle" onclick={wake}>Updates paused while you were away · tap to refresh</button>
+    {/if}
     <div class="list">
       {#each songs as song (song.id)}
         {@const active = previewId === song.id && previewState !== 'paused'}
@@ -398,7 +436,7 @@
         </div>
       {:else}
         {#if playlistError}
-          <p class="error">Couldn't load the playlist right now. Trying again shortly.</p>
+          <p class="error">{status.paused ? `Couldn't load the playlist: ${status.reason}.` : "Couldn't load the playlist right now. Trying again shortly."}</p>
         {:else if loaded && status.ready}
           <p class="note">No songs yet. Search above to add the first one.</p>
         {/if}
@@ -509,6 +547,14 @@
     font-weight: normal;
     font-size: 0.85em;
     opacity: 0.6;
+  }
+  .idle {
+    align-self: center;
+    margin-bottom: 0.4rem;
+    padding: 0.25em 0.9em;
+    border-radius: 999px;
+    font-size: 0.8rem;
+    opacity: 0.75;
   }
   .row {
     display: flex;

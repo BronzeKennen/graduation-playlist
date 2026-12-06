@@ -8,7 +8,7 @@ import { createQueue, DATA_DIR, readJson, writeJson } from './json-file.js'
 import { addTrack, getPlaylistSongs, removeTrack, UnavailableError } from './playlist.js'
 import { getTrack } from './spotify.js'
 
-export const MAX_SONGS_PER_GUEST = 3
+export const MAX_SONGS_PER_GUEST = 5
 
 const ADDED_FILE = path.join(DATA_DIR, 'guest-songs.json')
 const VOTES_FILE = path.join(DATA_DIR, 'votes.json')
@@ -99,6 +99,16 @@ const serialize = createQueue()
 /** The playlist, with this guest's own songs and votes marked. @param {string} guestId */
 export function viewFor(guestId) {
   return serialize(async () => view(await load(), hashGuest(guestId)))
+}
+
+/** How many songs each guest has on the playlist, by hashed guest ID, as last seen. Doesn't ask Spotify. */
+export function songCounts() {
+  return serialize(async () => {
+    /** @type {Map<string, number>} */
+    const counts = new Map()
+    for (const { guest } of (await load()).added.values()) counts.set(guest, (counts.get(guest) ?? 0) + 1)
+    return counts
+  })
 }
 
 /**

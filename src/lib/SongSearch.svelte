@@ -7,8 +7,10 @@
   /** @type {{ onselect?: (track: Track) => void }} */
   let { onselect } = $props()
 
-  const DEBOUNCE_MS = 300
-  const MIN_LENGTH = 2
+  // Every search can cost a request to Spotify, so only once typing has paused
+  // for a moment, and with at least 3 letters (the server ignores fewer).
+  const DEBOUNCE_MS = 600
+  const MIN_LENGTH = 3
 
   let query = $state('')
   /** @type {Track[]} */

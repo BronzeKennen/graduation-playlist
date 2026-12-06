@@ -4,6 +4,7 @@ import { nameOf } from '#lib/server/access.js'
 import { guestId } from '#lib/server/guards.js'
 import { MAX_SONGS_PER_GUEST, viewFor } from '#lib/server/guest-songs.js'
 import { getStatus } from '#lib/server/playlist.js'
+import { SpotifyPaused } from '#lib/server/spotify.js'
 
 /**
  * GET /api/status → { ready, reason, passcodeRequired, maxSongs, songs, mineCount, name }
@@ -18,7 +19,8 @@ export async function GET(event) {
   try {
     playlist = await viewFor(guestId(event))
   } catch (err) {
-    console.error('[api/status] could not load the playlist:', err instanceof Error ? err.message : err)
+    // A pause is logged once, when it starts (spotify.js), not on every guest's refresh.
+    if (!(err instanceof SpotifyPaused)) console.error('[api/status] could not load the playlist:', err instanceof Error ? err.message : err)
     // No `songs`, so the page keeps the list it has instead of showing an empty playlist.
     playlist = { playlistError: true, name: await nameOf(guestId(event)) }
   }

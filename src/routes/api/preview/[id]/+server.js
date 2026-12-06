@@ -3,7 +3,7 @@ import { limitKey } from '#lib/server/guards.js'
 import { TRACK_ID, UnavailableError } from '#lib/server/playlist.js'
 import { previewFor } from '#lib/server/preview.js'
 import { createRateLimiter } from '#lib/server/rate-limit.js'
-import { SpotifyError } from '#lib/server/spotify.js'
+import { SpotifyPaused } from '#lib/server/spotify.js'
 
 // Per guest. One tap can mean a few requests: phones fetch audio in pieces.
 const perMinute = createRateLimiter({ windowMs: 60_000, max: 60 })
@@ -40,7 +40,7 @@ export async function GET(event) {
     })
   } catch (err) {
     if (err instanceof UnavailableError) return fail(503, `Previews are off: ${err.message}`)
-    if (err instanceof SpotifyError && err.status === 429) return fail(429, 'Spotify is busy, try again in a minute')
+    if (err instanceof SpotifyPaused) return fail(503, err.message, err.seconds)
     console.error('[api/preview]', err instanceof Error ? err.message : err)
     return fail(502, 'Previews are not working right now')
   }

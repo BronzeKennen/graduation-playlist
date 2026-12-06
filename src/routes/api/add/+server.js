@@ -4,9 +4,9 @@ import { guestId, limitKey, partyPasscodeProblem, requireSameOrigin } from '#lib
 import { addFor, MAX_SONGS_PER_GUEST } from '#lib/server/guest-songs.js'
 import { TRACK_ID, UnavailableError } from '#lib/server/playlist.js'
 import { createRateLimiter } from '#lib/server/rate-limit.js'
-import { SpotifyError } from '#lib/server/spotify.js'
+import { SpotifyPaused } from '#lib/server/spotify.js'
 
-// Per guest, on top of the 3 slots: one song every 5 seconds, at most 10 an
+// Per guest, on top of the 5 slots: one song every 5 seconds, at most 10 an
 // hour (so removing and re-adding can't flood the playlist).
 const perBurst = createRateLimiter({ windowMs: 5_000, max: 1 })
 const perHour = createRateLimiter({ windowMs: 60 * 60_000, max: 10 })
@@ -56,7 +56,7 @@ export async function POST(event) {
     return json({ added: result === 'added', songs, mineCount, name: saved })
   } catch (err) {
     if (err instanceof UnavailableError) return fail(503, `Adding songs is off: ${err.message}`)
-    if (err instanceof SpotifyError && err.status === 429) return fail(429, 'Spotify is busy, try again in a minute')
+    if (err instanceof SpotifyPaused) return fail(503, err.message, err.seconds)
     console.error('[api/add]', err instanceof Error ? err.message : err)
     return fail(502, 'Could not add the song right now')
   }
