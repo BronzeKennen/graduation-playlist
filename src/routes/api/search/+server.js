@@ -1,4 +1,5 @@
 import { json } from '@sveltejs/kit'
+import { limitKey } from '#lib/server/guards.js'
 import { createRateLimiter } from '#lib/server/rate-limit.js'
 import { searchTracks, SpotifyError } from '#lib/server/spotify.js'
 
@@ -6,16 +7,17 @@ const MIN_LENGTH = 2
 const MAX_LENGTH = 100
 const MAX_LIMIT = 10
 
-// Per device, so one guest can't get the shared Spotify token rate-limited for everyone.
+// Per guest, so one guest can't get the shared Spotify token rate-limited for everyone.
 const searches = createRateLimiter({ windowMs: 60_000, max: 60 })
 
 /** GET /api/search?q=<text>&limit=<1-10> → [{ id, name, artists, album, image, url, uri }] */
-export async function GET({ url, request, getClientAddress }) {
+export async function GET(event) {
+  const { url, request } = event
   const q = (url.searchParams.get('q') ?? '').trim()
   if (q.length < MIN_LENGTH) return json([])
   if (q.length > MAX_LENGTH) return json({ error: 'Query too long' }, { status: 400 })
 
-  const client = getClientAddress()
+  const client = limitKey(event)
   const wait = searches.blocked(client)
   if (wait) return json({ error: 'Too many searches, slow down' }, { status: 429, headers: { 'Retry-After': String(wait) } })
   searches.hit(client)

@@ -2,10 +2,13 @@
   import { onMount, tick } from 'svelte'
   import { SvelteSet } from 'svelte/reactivity'
   import SongSearch from '#lib/SongSearch.svelte'
+  import { cleanName, NAME_MAX, NAME_MAX_UNITS, NAME_MIN, nameProblem } from '#lib/names.js'
+
+  let { data } = $props()
 
   /**
    * @typedef {{ id: string, name: string, artists: string, image: string | null, url: string,
-   *   mine: boolean, votes: number, myVote: -1 | 0 | 1 }} Song
+   *   mine: boolean, addedBy: string | null, votes: number, myVote: -1 | 0 | 1 }} Song
    */
 
   const REFRESH_MS = 30_000
@@ -35,19 +38,29 @@
   /** Songs Deezer has no preview of: their ▶ is dimmed. */
   const noPreview = new SvelteSet()
 
+  /** @type {string | null} the name this guest goes by, shown under the songs they add */
+  let myName = $state(null)
+  /** @type {HTMLDialogElement | undefined} */
+  let nameDialog = $state()
+  let nameInput = $state('')
+  let nameError = $state('')
+  /** @type {{ id: string, name: string } | null} the song to add once the guest has a name; null when changing it */
+  let pendingTrack = $state(null)
+
   // Every request gets a number, and only the newest one's reply updates the list:
   // the server handles requests in order, so that reply includes the older ones.
   let seq = 0
 
   let left = $derived(Math.max(status.maxSongs - mineCount, 0))
 
-  /** @param {{ songs?: Song[], mineCount?: number }} body */
+  /** @param {{ songs?: Song[], mineCount?: number, name?: string | null }} body */
   function apply(body) {
     if (Array.isArray(body.songs)) {
       songs = body.songs
       playlistError = false
     }
     if (typeof body.mineCount === 'number') mineCount = body.mineCount
+    if (body.name !== undefined) myName = body.name
   }
 
   /**
@@ -63,6 +76,8 @@
         : { cache: 'no-store' },
     )
     const body = await res.json().catch(() => ({}))
+    // No longer a member (say, the cookie ran out): the page shows how to get back in.
+    if (res.status === 403 && body.invite) location.reload()
     return { ok: res.ok, body, latest: id === seq }
   }
 
@@ -71,7 +86,7 @@
       const { ok, body, latest } = await send('/api/status')
       if (!latest) return
       if (!ok) throw new Error('status failed')
-      const { songs: _songs, mineCount: _mine, playlistError: failed, ...rest } = body
+      const { songs: _songs, mineCount: _mine, name: _name, playlistError: failed, ...rest } = body
       status = rest
       playlistError = Boolean(failed)
       apply(body)
@@ -83,6 +98,7 @@
   }
 
   onMount(() => {
+    if (!data.member) return
     refresh()
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') refresh()
@@ -121,23 +137,30 @@
     return true
   }
 
-  // Picking a search result adds it straight away.
-  /** @param {{ id: string, name: string }} track */
-  async function add(track) {
+  // Picking a search result adds it straight away. Before their first song, the
+  // guest picks the name that shows under the songs they add.
+  /** @param {{ id: string, name: string }} track @param {string} [name] the name they just picked */
+  async function add(track, name) {
     if (busy) return
     if (!status.ready) return void (message = { kind: 'error', text: `Adding songs is off: ${status.reason}` })
     if (passcodeMissing()) return
-    if (left === 0) {
+    // A song already on the playlist isn't added again, so it takes no slot and needs no name.
+    const onPlaylist = songs.some((s) => s.id === track.id)
+    if (left === 0 && !onPlaylist) {
       message = { kind: 'error', text: `You've already added ${status.maxSongs} songs. Remove one of yours (✕) to add another.` }
       return
     }
+    if (!myName && !name && !onPlaylist) return askName(track)
 
     busy = track.id
     message = { kind: 'info', text: `Adding "${track.name}"…` }
     try {
-      const { ok, body, latest } = await send('/api/add', { trackId: track.id, passcode })
+      const { ok, body, latest } = await send('/api/add', { trackId: track.id, passcode, name })
       if (latest) apply(body)
-      if (!ok) message = { kind: 'error', text: body.error ?? 'Could not add the song' }
+      if (body.needsName) {
+        message = null
+        askName(track)
+      } else if (!ok) message = { kind: 'error', text: body.error ?? 'Could not add the song' }
       else if (body.added) message = { kind: 'ok', text: `Added "${track.name}" 🎓` }
       else if (songs.find((s) => s.id === track.id)?.mine) message = { kind: 'info', text: `You already added "${track.name}"` }
       else message = { kind: 'info', text: `"${track.name}" is already on the playlist. Give it a ▲ instead.` }
@@ -147,6 +170,47 @@
       message = { kind: 'error', text: 'The server is not reachable' }
     } finally {
       busy = null
+    }
+  }
+
+  /** Opens the name box: before adding `track`, or (null) to change the name. @param {{ id: string, name: string } | null} track */
+  function askName(track) {
+    pendingTrack = track
+    nameInput = track ? '' : (myName ?? '')
+    nameError = ''
+    // Browsers from before <dialog> (Safari < 15.4) just show it, without dimming the page.
+    if (typeof nameDialog?.showModal === 'function') nameDialog.showModal()
+    else nameDialog?.setAttribute('open', '')
+  }
+
+  function closeNameBox() {
+    if (typeof nameDialog?.close === 'function') nameDialog.close()
+    else nameDialog?.removeAttribute('open')
+  }
+
+  /** @param {SubmitEvent} event */
+  async function submitName(event) {
+    event.preventDefault()
+    const name = cleanName(nameInput)
+    nameError = nameProblem(name) ?? ''
+    if (nameError) return
+    const track = pendingTrack
+    closeNameBox()
+    if (track) await add(track, name)
+    else await rename(name)
+  }
+
+  /** @param {string} name */
+  async function rename(name) {
+    if (name === myName) return
+    try {
+      const { ok, body, latest } = await send('/api/name', { name })
+      if (!ok) return void (message = { kind: 'error', text: body.error ?? 'Could not change your name' })
+      myName = body.name
+      if (latest) apply(body)
+      message = { kind: 'ok', text: `Your songs now say "added by ${body.name}"` }
+    } catch {
+      message = { kind: 'error', text: 'The server is not reachable' }
     }
   }
 
@@ -241,6 +305,13 @@
   <title>Graduation Playlist</title>
 </svelte:head>
 
+{#if !data.member}
+  <main class="locked">
+    <h1>Graduation Playlist</h1>
+    <p>This playlist is invite-only.</p>
+    <p class="note">Open the invite link the host sent you, or scan their QR code, then tap Join.</p>
+  </main>
+{:else}
 <main>
   <h1>Graduation Playlist</h1>
 
@@ -256,6 +327,9 @@
     <p class="note">
       {left > 0 ? `Pick a song to add it. You can add ${left} more.` : `You've added ${status.maxSongs} songs. Remove one of yours to add another.`}
     </p>
+    {#if myName}
+      <p class="me">Adding as <bdi>{myName}</bdi> · <button class="link" onclick={() => askName(null)}>change</button></p>
+    {/if}
   {/if}
 
   {#if message}<p class={message.kind} role="status">{message.text}</p>{/if}
@@ -265,7 +339,7 @@
     <div class="list">
       {#each songs as song (song.id)}
         {@const active = previewId === song.id && previewState !== 'paused'}
-        <div class="row" id="row-{song.id}" class:mine={song.mine} class:flash={flashId === song.id}>
+        <div class="row" id="row-{song.id}" class:mine={song.mine} class:named={song.addedBy} class:flash={flashId === song.id}>
           <button
             class="play"
             class:active
@@ -286,6 +360,7 @@
           <div class="text">
             <a href={song.url} target="_blank" rel="noreferrer"><strong>{song.name}</strong></a>
             <span>{song.artists}</span>
+            {#if song.addedBy}<span class="by">added by <bdi>{song.addedBy}</bdi></span>{/if}
           </div>
           <div class="votes" role="group" aria-label="Votes for {song.name}">
             {#if !song.mine}
@@ -341,7 +416,28 @@
     onended={() => (previewId = null)}
     onerror={previewFailed}
   ></audio>
+
+  <dialog bind:this={nameDialog} class="name-box" aria-labelledby="name-title">
+    <form onsubmit={submitName}>
+      <h2 id="name-title">{pendingTrack ? "What's your name?" : 'Change your name'}</h2>
+      <p class="hint">It shows under the songs you add. {NAME_MIN}–{NAME_MAX} characters, anything goes.</p>
+      <input
+        bind:value={nameInput}
+        maxlength={NAME_MAX_UNITS}
+        autocomplete="nickname"
+        enterkeyhint="done"
+        aria-label="Your name"
+        aria-invalid={nameError ? 'true' : undefined}
+      />
+      {#if nameError}<p class="error">{nameError}</p>{/if}
+      <div class="dialog-actions">
+        <button type="button" onclick={closeNameBox}>Cancel</button>
+        <button class="primary">{pendingTrack ? 'Add the song' : 'Save'}</button>
+      </div>
+    </form>
+  </dialog>
 </main>
+{/if}
 
 <style>
   main {
@@ -356,12 +452,28 @@
     height: 100vh;
     height: 100dvh;
   }
+  main.locked {
+    height: auto;
+    padding-top: 4rem;
+    text-align: center;
+  }
   h1 {
     color: #1db954;
     margin: 0;
   }
   p {
     margin: 0;
+  }
+  .me {
+    margin-top: -0.6rem;
+    font-size: 0.85rem;
+    opacity: 0.75;
+  }
+  .link {
+    padding: 0;
+    border: none;
+    border-radius: 0;
+    text-decoration: underline;
   }
   .passcode {
     font: inherit;
@@ -406,6 +518,12 @@
     border: 1px solid #8883;
     border-radius: 10px;
     font-size: 0.9rem;
+  }
+  /* The "added by" line makes the text taller than the cover art; less padding
+     keeps such rows nearly as short as the rest. */
+  .row.named {
+    padding-top: 0.25rem;
+    padding-bottom: 0.25rem;
   }
   .row.mine {
     border-color: #1db95488;
@@ -498,6 +616,61 @@
   .text span {
     font-size: 0.85em;
     opacity: 0.7;
+  }
+  /* Who added it: a small third line that only songs with a name get. */
+  .text .by {
+    font-size: 0.72em;
+    line-height: 1.15;
+    opacity: 0.55;
+  }
+  .name-box {
+    width: min(22rem, calc(100% - 2rem));
+    box-sizing: border-box;
+    padding: 1.25rem;
+    border: 1px solid #8884;
+    border-radius: 14px;
+    background: #fff;
+    color: inherit;
+  }
+  @media (prefers-color-scheme: dark) {
+    .name-box {
+      background: #0f172a;
+    }
+  }
+  .name-box::backdrop {
+    background: #0009;
+  }
+  .name-box form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+  }
+  .name-box h2 {
+    margin: 0;
+    font-size: 1.15rem;
+  }
+  .name-box input {
+    font: inherit;
+    padding: 0.6em 1em;
+    border-radius: 999px;
+    border: 1px solid #888;
+    background: transparent;
+    color: inherit;
+  }
+  .hint {
+    font-size: 0.9rem;
+    opacity: 0.75;
+  }
+  .dialog-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.5rem;
+  }
+  .primary {
+    background: #1db954;
+    border-color: #1db954;
+    color: #000;
+    font-weight: 600;
   }
   .votes {
     flex: none;

@@ -1,5 +1,5 @@
 import { json } from '@sveltejs/kit'
-import { guestId, requireSameOrigin } from '#lib/server/guards.js'
+import { guestId, limitKey, requireSameOrigin } from '#lib/server/guards.js'
 import { removeFor } from '#lib/server/guest-songs.js'
 import { TRACK_ID, UnavailableError } from '#lib/server/playlist.js'
 import { createRateLimiter } from '#lib/server/rate-limit.js'
@@ -12,14 +12,14 @@ const fail = (status, error) => json({ error }, { status })
 
 /** POST /api/remove { trackId } → { songs, mineCount }. Only songs this guest added can be removed. */
 export async function POST(event) {
-  const { request, getClientAddress } = event
+  const { request } = event
   requireSameOrigin(event)
   if (!request.headers.get('content-type')?.startsWith('application/json')) return fail(415, 'Expected JSON')
   const body = await request.json().catch(() => null)
   const trackId = body?.trackId
   if (typeof trackId !== 'string' || !TRACK_ID.test(trackId)) return fail(400, 'Invalid song')
 
-  const client = getClientAddress()
+  const client = limitKey(event)
   if (perMinute.blocked(client)) return fail(429, 'Slow down a little')
   perMinute.hit(client)
 

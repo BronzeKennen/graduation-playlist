@@ -1,11 +1,11 @@
 import { json } from '@sveltejs/kit'
-import { guestId, partyPasscodeProblem, requireSameOrigin } from '#lib/server/guards.js'
+import { guestId, limitKey, partyPasscodeProblem, requireSameOrigin } from '#lib/server/guards.js'
 import { voteFor } from '#lib/server/guest-songs.js'
 import { TRACK_ID, UnavailableError } from '#lib/server/playlist.js'
 import { createRateLimiter } from '#lib/server/rate-limit.js'
 import { SpotifyError } from '#lib/server/spotify.js'
 
-// Per device; plenty for people tapping arrows, not for a script.
+// Per guest; plenty for people tapping arrows, not for a script.
 const perMinute = createRateLimiter({ windowMs: 60_000, max: 60 })
 
 /** @param {number} status @param {string} error @param {number} [retryAfter] */
@@ -18,7 +18,7 @@ const fail = (status, error, retryAfter) =>
  * that this guest didn't add.
  */
 export async function POST(event) {
-  const { request, getClientAddress } = event
+  const { request } = event
   requireSameOrigin(event)
   if (!request.headers.get('content-type')?.startsWith('application/json')) return fail(415, 'Expected JSON')
   const body = await request.json().catch(() => null)
@@ -27,7 +27,7 @@ export async function POST(event) {
   if (typeof trackId !== 'string' || !TRACK_ID.test(trackId)) return fail(400, 'Invalid song')
   if (vote !== 1 && vote !== -1 && vote !== 0) return fail(400, 'Invalid vote')
 
-  const client = getClientAddress()
+  const client = limitKey(event)
   const passcode = partyPasscodeProblem(body.passcode, client)
   if (passcode) return fail(passcode.status, passcode.error, passcode.retryAfter)
 

@@ -1,22 +1,24 @@
 // What guests did: which songs each one added (up to MAX_SONGS_PER_GUEST, and
 // only those can they remove) and their votes on everyone else's songs.
 // Saved to disk so a restart keeps it. Server-only.
-import { createHash } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { nameLookup, setName } from './access.js'
+import { hashGuest } from './guards.js'
+import { createQueue, DATA_DIR, readJson, writeJson } from './json-file.js'
 import { addTrack, getPlaylistSongs, removeTrack, UnavailableError } from './playlist.js'
 import { getTrack } from './spotify.js'
-import { TOKEN_FILE } from './token-store.js'
 
 export const MAX_SONGS_PER_GUEST = 3
 
-const DIR = path.dirname(TOKEN_FILE)
-const ADDED_FILE = path.join(DIR, 'guest-songs.json')
-const VOTES_FILE = path.join(DIR, 'votes.json')
+const ADDED_FILE = path.join(DATA_DIR, 'guest-songs.json')
+const VOTES_FILE = path.join(DATA_DIR, 'votes.json')
 
 /** @typedef {1 | -1} Vote */
-/** @typedef {import('./playlist.js').Song & { mine: boolean, votes: number, myVote: Vote | 0 }} PlaylistSong */
-/** @typedef {{ songs: PlaylistSong[], mineCount: number }} View */
+/**
+ * @typedef {import('./playlist.js').Song & { mine: boolean, addedBy: string | null, votes: number, myVote: Vote | 0 }} PlaylistSong
+ * addedBy: the name of the guest who added it, if they have one
+ */
+/** @typedef {{ songs: PlaylistSong[], mineCount: number, name: string | null }} View name: the one this guest goes by */
 /**
  * @typedef {object} State
  * @property {Map<string, { guest: string, addedAt: string }>} added track ID → who added it
@@ -25,27 +27,6 @@ const VOTES_FILE = path.join(DIR, 'votes.json')
 
 /** @type {State | null} */
 let state = null
-
-/** @param {string} file @returns {Promise<Record<string, any>>} */
-async function readJson(file) {
-  try {
-    const data = JSON.parse(await readFile(file, 'utf8'))
-    if (data && typeof data === 'object' && !Array.isArray(data)) return data
-  } catch (err) {
-    if (/** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') return {}
-  }
-  console.warn(`[guest-songs] ignoring unreadable ${file}`)
-  return {}
-}
-
-/** Writes a file only this user can read, all at once (never half-written). @param {string} file @param {unknown} data */
-async function writeJson(file, data) {
-  await mkdir(DIR, { recursive: true, mode: 0o700 })
-  await chmod(DIR, 0o700)
-  const tmp = `${file}.${process.pid}.tmp`
-  await writeFile(tmp, JSON.stringify(data), { mode: 0o600 })
-  await rename(tmp, file)
-}
 
 async function load() {
   if (state) return state
@@ -68,9 +49,6 @@ const saveAdded = (/** @type {State} */ s) => writeJson(ADDED_FILE, Object.fromE
 const saveVotes = (/** @type {State} */ s) =>
   writeJson(VOTES_FILE, Object.fromEntries([...s.votes].map(([id, ballots]) => [id, Object.fromEntries(ballots)])))
 
-// The cookie value works like a password for the guest's songs; only its hash is stored.
-const hashGuest = (/** @type {string} */ guestId) => createHash('sha256').update(guestId).digest('hex')
-
 /** Deletes the entries of songs that aren't in `keep`; true if there were any. @param {Map<string, unknown>} map @param {Set<string>} keep */
 function forget(map, keep) {
   let changed = false
@@ -84,19 +62,21 @@ function forget(map, keep) {
 }
 
 /**
- * The playlist as this guest sees it: which songs are theirs, each song's score
- * (up votes minus down votes) and their own vote. Also forgets songs that left
- * the playlist (e.g. removed in the Spotify app), which frees their owner's slot
- * and drops their votes.
+ * The playlist as this guest sees it: which songs are theirs, who added each
+ * song, each song's score (up votes minus down votes) and their own vote. Also
+ * forgets songs that left the playlist (e.g. removed in the Spotify app), which
+ * frees their owner's slot and drops their votes.
  * @param {State} s @param {string} guest
  * @returns {Promise<View>}
  */
 async function view(s, guest) {
+  const nameOf = await nameLookup()
+  const name = nameOf(guest)
   let songs
   try {
     songs = await getPlaylistSongs()
   } catch (err) {
-    if (err instanceof UnavailableError) return { songs: [], mineCount: 0 }
+    if (err instanceof UnavailableError) return { songs: [], mineCount: 0, name }
     throw err
   }
   const onPlaylist = new Set(songs.map((song) => song.id))
@@ -104,25 +84,17 @@ async function view(s, guest) {
   if (forget(s.votes, onPlaylist)) await saveVotes(s)
 
   const marked = songs.map((song) => {
+    const adder = s.added.get(song.id)?.guest
     const ballots = s.votes.get(song.id)
     let votes = 0
     for (const vote of ballots?.values() ?? []) votes += vote
-    return { ...song, mine: s.added.get(song.id)?.guest === guest, votes, myVote: ballots?.get(guest) ?? 0 }
+    return { ...song, mine: adder === guest, addedBy: adder ? nameOf(adder) : null, votes, myVote: ballots?.get(guest) ?? 0 }
   })
-  return { songs: marked, mineCount: marked.filter((song) => song.mine).length }
+  return { songs: marked, mineCount: marked.filter((song) => song.mine).length, name }
 }
 
-let queue = Promise.resolve()
-
-/** One guest action at a time, so two quick adds can't both take the last slot. @template T @param {() => Promise<T>} task */
-function serialize(task) {
-  const run = queue.then(task, task)
-  queue = run.then(
-    () => {},
-    () => {},
-  )
-  return run
-}
+// One guest action at a time, so two quick adds can't both take the last slot.
+const serialize = createQueue()
 
 /** The playlist, with this guest's own songs and votes marked. @param {string} guestId */
 export function viewFor(guestId) {
@@ -130,16 +102,22 @@ export function viewFor(guestId) {
 }
 
 /**
- * Adds a song for this guest if they haven't used their MAX_SONGS_PER_GUEST.
+ * Adds a song for this guest if it isn't on the playlist yet, they haven't used
+ * their MAX_SONGS_PER_GUEST, and they have a name to show under it.
  * @param {string} guestId @param {string} trackId
- * @returns {Promise<View & { result: 'added' | 'duplicate' | 'full' | 'unknown' }>}
+ * @param {string} [name] becomes the guest's name first; clean and check it beforehand (names.js)
+ * @returns {Promise<View & { result: 'added' | 'duplicate' | 'full' | 'needsName' | 'unknown' }>}
  */
-export function addFor(guestId, trackId) {
+export function addFor(guestId, trackId, name) {
   return serialize(async () => {
     const s = await load()
     const guest = hashGuest(guestId)
+    if (name) await setName(guestId, name)
     const before = await view(s, guest)
+    // Already there: it stays credited to whoever added it, and costs this guest nothing.
+    if (before.songs.some((song) => song.id === trackId)) return { result: 'duplicate', ...before }
     if (before.mineCount >= MAX_SONGS_PER_GUEST) return { result: 'full', ...before }
+    if (!before.name) return { result: 'needsName', ...before }
 
     const track = await getTrack(trackId)
     if (!track) return { result: 'unknown', ...before }

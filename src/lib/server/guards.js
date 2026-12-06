@@ -20,14 +20,20 @@ export function requireSameOrigin(event) {
 const GUEST_COOKIE = 'guest'
 const GUEST_ID = /^[A-Za-z0-9_-]{43}$/
 
+/** This browser's guest ID if it has one already; unlike guestId(), never makes one. @param {import('@sveltejs/kit').Cookies} cookies */
+export function existingGuestId(cookies) {
+  const id = cookies.get(GUEST_COOKIE)
+  return id && GUEST_ID.test(id) ? id : null
+}
+
 /**
  * This browser's random guest ID, from its cookie or newly made. It decides
  * whose slots are whose, so it's httpOnly (page scripts can't read it).
  * @param {{ cookies: import('@sveltejs/kit').Cookies, url: URL }} event
  */
 export function guestId({ cookies, url }) {
-  const existing = cookies.get(GUEST_COOKIE)
-  if (existing && GUEST_ID.test(existing)) return existing
+  const existing = existingGuestId(cookies)
+  if (existing) return existing
   const id = randomBytes(32).toString('base64url')
   cookies.set(GUEST_COOKIE, id, {
     path: '/',
@@ -39,6 +45,17 @@ export function guestId({ cookies, url }) {
   })
   return id
 }
+
+// The cookie value works like a password for the guest's songs; only its hash is stored.
+export const hashGuest = (/** @type {string} */ guestId) => createHash('sha256').update(guestId).digest('hex')
+
+/**
+ * What per-guest limits count by: the guest, not their address. Only members get
+ * through to /api, so each key is a person who joined with an invite, even when
+ * every request arrives from one address (as it does through Tailscale Funnel).
+ * @param {{ cookies: import('@sveltejs/kit').Cookies, url: URL }} event
+ */
+export const limitKey = (event) => hashGuest(guestId(event))
 
 const digest = (/** @type {string} */ s) => createHash('sha256').update(s).digest()
 
@@ -68,12 +85,12 @@ export function adminPasscodeProblem(given) {
   return null
 }
 
-// Per device, shared by adding and voting: 5 wrong guesses lock it out for 10 min.
+// Per guest, shared by adding and voting: 5 wrong guesses lock them out for 10 min.
 const wrongPartyPasscodes = createRateLimiter({ windowMs: 10 * 60_000, max: 5 })
 
 /**
  * Checks the party passcode guests send, if one is set.
- * @param {unknown} given @param {string} client the device's address
+ * @param {unknown} given @param {string} client the guest's limitKey()
  * @returns {{ status: number, error: string, retryAfter?: number } | null} null when it's fine
  */
 export function partyPasscodeProblem(given, client) {

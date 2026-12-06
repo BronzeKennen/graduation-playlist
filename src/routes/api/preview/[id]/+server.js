@@ -1,10 +1,11 @@
 import { json } from '@sveltejs/kit'
+import { limitKey } from '#lib/server/guards.js'
 import { TRACK_ID, UnavailableError } from '#lib/server/playlist.js'
 import { previewFor } from '#lib/server/preview.js'
 import { createRateLimiter } from '#lib/server/rate-limit.js'
 import { SpotifyError } from '#lib/server/spotify.js'
 
-// Per device. One tap can mean a few requests: phones fetch audio in pieces.
+// Per guest. One tap can mean a few requests: phones fetch audio in pieces.
 const perMinute = createRateLimiter({ windowMs: 60_000, max: 60 })
 
 /** @param {number} status @param {string} error @param {number} [retryAfter] */
@@ -15,10 +16,11 @@ const fail = (status, error, retryAfter) =>
  * GET /api/preview/<track ID> → redirects to the song's 30-second MP3 (this is
  * an <audio> element's src), or 404 if the song isn't on the playlist or has no preview.
  */
-export async function GET({ params, getClientAddress }) {
+export async function GET(event) {
+  const { params } = event
   if (!TRACK_ID.test(params.id)) return fail(400, 'Invalid song')
 
-  const client = getClientAddress()
+  const client = limitKey(event)
   const wait = perMinute.blocked(client)
   if (wait) return fail(429, 'Slow down a little', wait)
   perMinute.hit(client)

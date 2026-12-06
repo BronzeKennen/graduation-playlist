@@ -1,6 +1,6 @@
 /**
- * In-memory sliding-window limiter keyed by client address. It forgets
- * everything on restart, which is fine for one party.
+ * In-memory sliding-window limiter, keyed by guest (limitKey() in guards.js) or
+ * by client address. It forgets everything on restart, which is fine for one party.
  * @param {{ windowMs: number, max: number, maxKeys?: number }} options
  */
 export function createRateLimiter({ windowMs, max, maxKeys = 1000 }) {

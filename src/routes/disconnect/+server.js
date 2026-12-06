@@ -1,13 +1,12 @@
 import { redirect } from '@sveltejs/kit'
-import { adminPasscodeProblem, requireSameOrigin } from '#lib/server/guards.js'
+import { isAdmin } from '#lib/server/admin.js'
+import { requireSameOrigin } from '#lib/server/guards.js'
 import { disconnect, setLoginResult } from '#lib/server/playlist.js'
 
 export async function POST(event) {
   requireSameOrigin(event)
-  const form = await event.request.formData()
-  const problem = adminPasscodeProblem(form.get('passcode'))
-  if (problem) {
-    setLoginResult({ ok: false, message: problem })
+  if (!isAdmin(event)) {
+    setLoginResult({ ok: false, message: 'Log in first.' })
     redirect(303, '/connect')
   }
 

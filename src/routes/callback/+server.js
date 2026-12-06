@@ -4,7 +4,7 @@ import { SpotifyError } from '#lib/server/spotify.js'
 
 /**
  * Spotify sends the browser back here after the one-time login. Only a login
- * started with the admin passcode has a valid `state`; anything else is refused.
+ * the logged-in admin started has a valid `state`; anything else is refused.
  */
 export async function GET(event) {
   const params = event.url.searchParams
